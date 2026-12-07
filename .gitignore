@@ -27,3 +27,19 @@ Thumbs.db
 # Logs
 *.log
 npm-debug.log*
+
+# Local deployment/runtime artifacts
+logs/
+data/tts-config.json
+qwen/voices/
+qwen/previews/
+qwen/__pycache__/
+
+# Benchmark artifacts (local)
+benchmark_results/
+download_log.txt
+*.deb
+sox_extracted/
+sox_libs/
+sox_libs_2/
+benchmark/qwen_env/

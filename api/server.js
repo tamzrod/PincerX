@@ -17,14 +17,105 @@ const localization = require('../story/story-localization');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+const HOST = process.env.HOST || '127.0.0.1';
 
 const PDF_DIR = path.join(__dirname, '..', 'pdfs');
 const CONFIG_PATH = path.join(__dirname, '..', 'data', 'ai-config.json');
 const STORIES_DIR = path.join(__dirname, '..', 'data', 'stories');
 const TTS_CACHE_DIR = path.join(__dirname, '..', 'data', 'tts-cache');
+const TTS_CONFIG_PATH = path.join(__dirname, '..', 'data', 'tts-config.json');
 
 // Regex to validate that a TTS cache key is a SHA-256 hex digest (64 lowercase hex chars).
 const SHA256_RE = /^[0-9a-f]{64}$/;
+
+const VALID_TTS_ENGINES = ['zonos', 'qwen'];
+const DEFAULT_TTS_CONFIG = {
+  engine: 'zonos',
+  qwenUrl: process.env.QWEN_TTS_URL || 'http://127.0.0.1:5051',
+  mp3BitrateKbps: 128,
+};
+
+function readTtsConfig() {
+  try {
+    if (fs.existsSync(TTS_CONFIG_PATH)) {
+      const stored = JSON.parse(fs.readFileSync(TTS_CONFIG_PATH, 'utf8'));
+      return {
+        engine: VALID_TTS_ENGINES.includes(stored.engine) ? stored.engine : DEFAULT_TTS_CONFIG.engine,
+        qwenUrl: (typeof stored.qwenUrl === 'string' && stored.qwenUrl.trim()) ? stored.qwenUrl.trim().replace(/\/+$/, '') : DEFAULT_TTS_CONFIG.qwenUrl,
+        mp3BitrateKbps: Number.isFinite(Number(stored.mp3BitrateKbps)) ? Math.max(64, Math.min(320, Math.round(Number(stored.mp3BitrateKbps)))) : DEFAULT_TTS_CONFIG.mp3BitrateKbps,
+      };
+    }
+  } catch { /* ignore */ }
+  return { ...DEFAULT_TTS_CONFIG };
+}
+
+function writeTtsConfig(next) {
+  fs.mkdirSync(path.dirname(TTS_CONFIG_PATH), { recursive: true });
+  fs.writeFileSync(TTS_CONFIG_PATH, JSON.stringify(next, null, 2), 'utf8');
+  return next;
+}
+
+function getQwenUrl() {
+  return readTtsConfig().qwenUrl || DEFAULT_TTS_CONFIG.qwenUrl;
+}
+
+function ttsCacheExt(engine) {
+  return engine === 'qwen' ? '.mp3' : '.wav';
+}
+
+function ttsContentType(engine) {
+  return engine === 'qwen' ? 'audio/mpeg' : 'audio/wav';
+}
+
+/**
+ * Convert a WAV buffer to MP3 using ffmpeg (libmp3lame).
+ * Temp files are used only transiently and cleaned up. On failure the temp
+ * WAV is preserved for inspection.
+ */
+async function convertWavBufferToMp3(wavBuf, bitrateKbps = 128) {
+  const { execFile } = require('child_process');
+  const os = require('os');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pincerx-tts-'));
+  const wavPath = path.join(tmpDir, 'input.wav');
+  const mp3Path = path.join(tmpDir, 'output.mp3');
+  try {
+    fs.writeFileSync(wavPath, wavBuf);
+    await new Promise((resolve, reject) => {
+      execFile('ffmpeg', [
+        '-y', '-v', 'error',
+        '-i', wavPath,
+        '-vn',
+        '-codec:a', 'libmp3lame',
+        '-b:a', `${bitrateKbps}k`,
+        mp3Path,
+      ], { timeout: 120000 }, (err, _stdout, stderr) => {
+        if (err) return reject(new Error(`ffmpeg failed: ${stderr || err.message}`));
+        resolve();
+      });
+    });
+    if (!fs.existsSync(mp3Path) || fs.statSync(mp3Path).size === 0) {
+      throw new Error('ffmpeg produced no MP3 output');
+    }
+    // Verify MP3 is decodable
+    await new Promise((resolve, reject) => {
+      execFile('ffprobe', ['-v', 'error', '-show_format', '-of', 'json', mp3Path], { timeout: 30000 }, (err, _stdout, stderr) => {
+        if (err) return reject(new Error(`MP3 verification failed: ${stderr || err.message}`));
+        resolve();
+      });
+    });
+    const mp3 = fs.readFileSync(mp3Path);
+    // Cleanup temp files only after verified MP3 read
+    try { fs.unlinkSync(wavPath); } catch {}
+    try { fs.unlinkSync(mp3Path); } catch {}
+    try { fs.rmdirSync(tmpDir); } catch {}
+    return mp3;
+  } catch (e) {
+    // Preserve temp WAV on failure for diagnosis; clean mp3 if partial
+    try { if (fs.existsSync(mp3Path)) fs.unlinkSync(mp3Path); } catch {}
+    e.preservedWav = wavPath;
+    throw e;
+  }
+}
 
 // Story ID validation regex — must stay in sync with the route-level guard.
 const STORY_ID_RE = /^[a-z0-9-]+$/;
@@ -379,16 +470,11 @@ const TTS_DEFAULT_PITCH_STD = 45.0;
 
 /**
  * Build a deterministic cache key from the normalised TTS request parameters.
- *
- * @param {string} text - The (already trimmed+capped) text to synthesize.
- * @param {string} voiceId - Voice ID, or empty string for the default voice.
- * @param {number|undefined} speakingRate - Speaking rate (tokens/s).
- * @param {number|undefined} pitchStd - Pitch standard deviation.
- * @param {string} emotionPreset - Emotion preset name.
- * @returns {string} Hex SHA-256 digest usable as a filename stem.
+ * Includes engine so zonos/qwen caches never collide.
  */
-function ttsCacheKey(text, voiceId, speakingRate, pitchStd, emotionPreset) {
+function ttsCacheKey(text, voiceId, speakingRate, pitchStd, emotionPreset, engine = 'zonos') {
   const normalized = JSON.stringify({
+    engine: engine || 'zonos',
     text,
     voice_id: voiceId || '',
     speaking_rate: typeof speakingRate === 'number' ? speakingRate : TTS_DEFAULT_SPEAKING_RATE,
@@ -587,29 +673,69 @@ function splitDialogueFromAttribution(chunk) {
 
 
 /**
- * Ensure that the WAV audio for *text* with the given voice settings is present
- * in the disk cache.  Returns the cached Buffer (from disk or freshly
- * synthesized) and whether it was a cache hit.
- *
- * Throws an Error (with message starting "TTS service error:") on Zonos
- * failures, or re-throws native network errors so the caller can apply
- * ttsFetchError() to them.
- *
- * @param {string} text - Already-trimmed text.
- * @param {string} voiceId
- * @param {number|undefined} speakingRate
- * @param {number|undefined} pitchStd
- * @param {string} emotionPreset
- * @returns {Promise<{buf: Buffer, hit: boolean}>}
+ * Ensure that synthesized audio for *text* with the given settings is present
+ * in the disk cache. Engine-aware:
+ *  - zonos: caches WAV (as before)
+ *  - qwen:  synthesizes WAV via Qwen sidecar, converts to MP3 (final policy),
+ *           caches MP3, deletes temp WAV. On conversion failure temp WAV is preserved.
  */
-async function _ensureAudioCached(text, voiceId, speakingRate, pitchStd, emotionPreset) {
-  const cacheKey = ttsCacheKey(text, voiceId, speakingRate, pitchStd, emotionPreset);
-  const cachePath = path.join(TTS_CACHE_DIR, `${cacheKey}.wav`);
+async function _ensureAudioCached(text, voiceId, speakingRate, pitchStd, emotionPreset, engineOpt) {
+  const cfg = readTtsConfig();
+  const engine = engineOpt || cfg.engine || 'zonos';
+  const ext = ttsCacheExt(engine);
+  const contentType = ttsContentType(engine);
+  const cacheKey = ttsCacheKey(text, voiceId, speakingRate, pitchStd, emotionPreset, engine);
+  const cachePath = path.join(TTS_CACHE_DIR, `${cacheKey}${ext}`);
 
   if (fs.existsSync(cachePath)) {
-    return { buf: fs.readFileSync(cachePath), hit: true };
+    return { buf: fs.readFileSync(cachePath), hit: true, contentType, engine, cachePath };
   }
 
+  if (engine === 'qwen') {
+    if (!voiceId) {
+      const e = new Error('TTS service error: Qwen engine requires a voice_id (design/save a voice first).');
+      throw e;
+    }
+    const qwenUrl = getQwenUrl();
+    let response;
+    try {
+      response = await fetch(`${qwenUrl}/synthesize`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, voice_id: voiceId, language: 'English' }),
+        signal: AbortSignal.timeout(TTS_TIMEOUT_MS),
+      });
+    } catch (e) {
+      const msg = e.cause?.message || e.message;
+      if (msg.includes('ECONNREFUSED')) {
+        throw new Error(`TTS service unreachable: ${msg}. Is the Qwen TTS sidecar running on ${qwenUrl}?`);
+      }
+      throw e;
+    }
+    if (!response.ok) {
+      const detail = await response.text().catch(() => response.statusText);
+      throw new Error(`TTS service error: ${detail}`);
+    }
+    const wavBuf = Buffer.from(await response.arrayBuffer());
+    // Convert to MP3 (final format policy). Temp WAV lives only inside converter.
+    let mp3Buf;
+    try {
+      mp3Buf = await convertWavBufferToMp3(wavBuf, cfg.mp3BitrateKbps || 128);
+    } catch (convErr) {
+      // On failure, preserve the raw WAV as a fallback artifact for diagnosis.
+      const fallbackWav = path.join(TTS_CACHE_DIR, `${cacheKey}.failed.wav`);
+      try { fs.writeFileSync(fallbackWav, wavBuf); } catch {}
+      throw new Error(`TTS service error: MP3 conversion failed: ${convErr.message}. Source WAV preserved at ${fallbackWav}`);
+    }
+    try {
+      fs.writeFileSync(cachePath, mp3Buf);
+    } catch (writeErr) {
+      console.warn('[TTS cache] Failed to write cache file:', writeErr.message);
+    }
+    return { buf: mp3Buf, hit: false, contentType, engine, cachePath };
+  }
+
+  // Default: Zonos
   const zonosUrl = process.env.ZONOS_URL || 'http://localhost:8000';
   const zonosBody = { text };
   if (voiceId) zonosBody.voice_id = voiceId;
@@ -636,7 +762,7 @@ async function _ensureAudioCached(text, voiceId, speakingRate, pitchStd, emotion
   } catch (writeErr) {
     console.warn('[TTS cache] Failed to write cache file:', writeErr.message);
   }
-  return { buf, hit: false };
+  return { buf, hit: false, contentType, engine, cachePath };
 }
 
 app.post('/tts', async (req, res) => {
@@ -649,10 +775,17 @@ app.post('/tts', async (req, res) => {
   const emotionPreset = typeof emotion_preset === 'string' ? emotion_preset.trim() : '';
 
   try {
-    const { buf, hit } = await _ensureAudioCached(trimmed, voiceId, speaking_rate, pitch_std, emotionPreset);
-    res.set('Content-Type', 'audio/wav');
+    const { buf, hit, contentType, engine } = await _ensureAudioCached(trimmed, voiceId, speaking_rate, pitch_std, emotionPreset);
+    const ct = contentType || 'audio/wav';
+    res.set('Content-Type', ct);
     res.set('Content-Length', String(buf.length));
     res.set('X-TTS-Cache', hit ? 'hit' : 'miss');
+    res.set('X-TTS-Engine', engine || readTtsConfig().engine);
+    const wantDownload = req.query.download === '1' || req.body.download === true;
+    if (wantDownload) {
+      const ext = ct === 'audio/mpeg' ? 'mp3' : 'wav';
+      res.set('Content-Disposition', `attachment; filename="pincerx-tts.${ext}"`);
+    }
     return res.send(buf);
   } catch (e) {
     if (e.message.startsWith('TTS service error:')) {
@@ -678,19 +811,31 @@ app.post('/tts/cached', (req, res) => {
   const trimmed = text.trim().slice(0, TTS_MAX_CHARS);
   const voiceId = typeof voice_id === 'string' ? voice_id.trim() : '';
   const emotionPreset = typeof emotion_preset === 'string' ? emotion_preset.trim() : '';
+  const engine = readTtsConfig().engine || 'zonos';
+  const ext = ttsCacheExt(engine);
+  const contentType = ttsContentType(engine);
 
-  const cacheKey = ttsCacheKey(trimmed, voiceId, speaking_rate, pitch_std, emotionPreset);
-  const cachePath = path.join(TTS_CACHE_DIR, `${cacheKey}.wav`);
+  const cacheKey = ttsCacheKey(trimmed, voiceId, speaking_rate, pitch_std, emotionPreset, engine);
+  const cachePath = path.join(TTS_CACHE_DIR, `${cacheKey}${ext}`);
 
   if (!fs.existsSync(cachePath)) {
-    return res.status(204).end();
+    // Backward compat: check legacy .wav key without engine in key (pre-engine-key cache)
+    if (engine === 'zonos') {
+      const legacyKey = ttsCacheKey(trimmed, voiceId, speaking_rate, pitch_std, emotionPreset, 'zonos');
+      const legacyPath = path.join(TTS_CACHE_DIR, `${legacyKey}.wav`);
+      if (!fs.existsSync(legacyPath)) return res.status(204).end();
+    } else {
+      return res.status(204).end();
+    }
   }
 
   try {
-    const buf = fs.readFileSync(cachePath);
-    res.set('Content-Type', 'audio/wav');
+    const finalPath = fs.existsSync(cachePath) ? cachePath : path.join(TTS_CACHE_DIR, `${ttsCacheKey(trimmed, voiceId, speaking_rate, pitch_std, emotionPreset, 'zonos')}.wav`);
+    const buf = fs.readFileSync(finalPath);
+    res.set('Content-Type', contentType);
     res.set('Content-Length', String(buf.length));
     res.set('X-TTS-Cache', 'hit');
+    res.set('X-TTS-Engine', engine);
     return res.send(buf);
   } catch {
     return res.status(204).end();
@@ -759,10 +904,12 @@ function startPrebakeJob(chapterText, voiceId, speakingRate, pitchStd, emotionPr
   _prebakeJobs.set(jobId, job);
 
   (async () => {
+    const engine = readTtsConfig().engine || 'zonos';
     // Wait for the Zonos sidecar to be reachable before processing chunks.
-    // This avoids flooding the log with "chunk failed: fetch failed" messages
-    // when pincerx starts before the Zonos model has finished loading.
-    await _waitForZonos();
+    // (Only meaningful for Zonos; Qwen sidecar is local and fast to report health.)
+    if (engine === 'zonos') {
+      await _waitForZonos();
+    }
 
     const generatedKeys = [];
     for (const chunk of chunks) {
@@ -776,9 +923,9 @@ function startPrebakeJob(chapterText, voiceId, speakingRate, pitchStd, emotionPr
         ? characterVoiceMap[chunk.speaker]
         : voiceId;
 
-      const cacheKey = ttsCacheKey(chunk.text, effectiveVoiceId, speakingRate, pitchStd, chunk.emotion);
+      const cacheKey = ttsCacheKey(chunk.text, effectiveVoiceId, speakingRate, pitchStd, chunk.emotion, engine);
       try {
-        await _ensureAudioCached(chunk.text, effectiveVoiceId, speakingRate, pitchStd, chunk.emotion);
+        await _ensureAudioCached(chunk.text, effectiveVoiceId, speakingRate, pitchStd, chunk.emotion, engine);
         generatedKeys.push(cacheKey);
       } catch (e) {
         job.errors++;
@@ -848,11 +995,153 @@ app.get('/tts/voice-presets', async (_req, res) => {
  * Call this after re-uploading a voice embedding so that stale audio generated
  * with the old embedding is not served from the cache.
  */
+
+/**
+ * GET /tts/config
+ * Returns current TTS engine configuration and a quick availability hint.
+ */
+app.get('/tts/config', async (_req, res) => {
+  const cfg = readTtsConfig();
+  // lightweight health hints (non-blocking failures)
+  let qwen = { reachable: false };
+  let zonos = { reachable: false };
+  try {
+    const r = await fetch(`${cfg.qwenUrl}/health`, { signal: AbortSignal.timeout(2000) });
+    if (r.ok) { qwen = { reachable: true, ...(await r.json().catch(() => ({}))) }; }
+  } catch (e) { qwen = { reachable: false, error: e.cause?.message || e.message }; }
+  try {
+    const zonosUrl = process.env.ZONOS_URL || 'http://localhost:8000';
+    const r = await fetch(`${zonosUrl}/health`, { signal: AbortSignal.timeout(2000) });
+    zonos = { reachable: r.ok, status: r.status };
+  } catch (e) { zonos = { reachable: false, error: e.cause?.message || e.message }; }
+  return res.json({ ...cfg, zonos, qwen });
+});
+
+/**
+ * POST /tts/config
+ * Body: { engine: "zonos"|"qwen", qwenUrl?, mp3BitrateKbps? }
+ */
+app.post('/tts/config', (req, res) => {
+  const current = readTtsConfig();
+  const next = { ...current };
+  if (req.body.engine !== undefined) {
+    if (!VALID_TTS_ENGINES.includes(req.body.engine)) {
+      return res.status(400).json({ error: `engine must be one of: ${VALID_TTS_ENGINES.join(', ')}` });
+    }
+    next.engine = req.body.engine;
+  }
+  if (typeof req.body.qwenUrl === 'string' && req.body.qwenUrl.trim()) {
+    next.qwenUrl = req.body.qwenUrl.trim().replace(/\/+$/, '');
+  }
+  if (req.body.mp3BitrateKbps !== undefined) {
+    const br = Number(req.body.mp3BitrateKbps);
+    if (!Number.isFinite(br) || br < 64 || br > 320) {
+      return res.status(400).json({ error: 'mp3BitrateKbps must be a number between 64 and 320.' });
+    }
+    next.mp3BitrateKbps = Math.round(br);
+  }
+  try {
+    writeTtsConfig(next);
+    return res.json({ message: 'TTS configuration saved.', config: next });
+  } catch (e) {
+    return res.status(500).json({ error: `Could not save TTS config: ${e.message}` });
+  }
+});
+
+// ── Qwen TTS proxy endpoints ─────────────────────────────────────────────────
+app.get('/tts/qwen/health', async (_req, res) => {
+  try {
+    const r = await fetch(`${getQwenUrl()}/health`, { signal: AbortSignal.timeout(5000) });
+    const body = await r.text();
+    res.status(r.status).type('application/json').send(body);
+  } catch (e) {
+    return res.status(502).json({ error: `Qwen TTS unreachable: ${e.cause?.message || e.message}` });
+  }
+});
+
+app.get('/tts/qwen/voices', async (_req, res) => {
+  try {
+    const r = await fetch(`${getQwenUrl()}/voices`, { signal: AbortSignal.timeout(10000) });
+    const body = await r.text();
+    res.status(r.status).type('application/json').send(body);
+  } catch (e) {
+    return res.status(502).json({ error: `Qwen TTS unreachable: ${e.cause?.message || e.message}` });
+  }
+});
+
+app.post('/tts/qwen/voices/design', async (req, res) => {
+  try {
+    const r = await fetch(`${getQwenUrl()}/voices/design`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req.body || {}),
+      signal: AbortSignal.timeout(300000),
+    });
+    const body = await r.text();
+    res.status(r.status).type('application/json').send(body);
+  } catch (e) {
+    return res.status(502).json({ error: `Qwen TTS unreachable: ${e.cause?.message || e.message}` });
+  }
+});
+
+app.get('/tts/qwen/voices/preview/:id.wav', async (req, res) => {
+  try {
+    const r = await fetch(`${getQwenUrl()}/voices/preview/${encodeURIComponent(req.params.id)}.wav`, { signal: AbortSignal.timeout(30000) });
+    if (!r.ok) {
+      const t = await r.text().catch(() => '');
+      return res.status(r.status).json({ error: t || `HTTP ${r.status}` });
+    }
+    const buf = Buffer.from(await r.arrayBuffer());
+    res.set('Content-Type', 'audio/wav');
+    res.set('Content-Length', String(buf.length));
+    return res.send(buf);
+  } catch (e) {
+    return res.status(502).json({ error: `Qwen TTS unreachable: ${e.cause?.message || e.message}` });
+  }
+});
+
+app.post('/tts/qwen/voices/save', async (req, res) => {
+  try {
+    const r = await fetch(`${getQwenUrl()}/voices/save`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req.body || {}),
+      signal: AbortSignal.timeout(30000),
+    });
+    const body = await r.text();
+    res.status(r.status).type('application/json').send(body);
+  } catch (e) {
+    return res.status(502).json({ error: `Qwen TTS unreachable: ${e.cause?.message || e.message}` });
+  }
+});
+
+app.delete('/tts/qwen/voices/:id', async (req, res) => {
+  try {
+    const r = await fetch(`${getQwenUrl()}/voices/${encodeURIComponent(req.params.id)}`, {
+      method: 'DELETE',
+      signal: AbortSignal.timeout(10000),
+    });
+    const body = await r.text();
+    res.status(r.status).type('application/json').send(body);
+  } catch (e) {
+    return res.status(502).json({ error: `Qwen TTS unreachable: ${e.cause?.message || e.message}` });
+  }
+});
+
+app.post('/tts/qwen/unload', async (_req, res) => {
+  try {
+    const r = await fetch(`${getQwenUrl()}/unload`, { method: 'POST', signal: AbortSignal.timeout(30000) });
+    const body = await r.text();
+    res.status(r.status).type('application/json').send(body);
+  } catch (e) {
+    return res.status(502).json({ error: `Qwen TTS unreachable: ${e.cause?.message || e.message}` });
+  }
+});
 app.delete('/tts/cache', (_req, res) => {
   try {
-    const files = fs.readdirSync(TTS_CACHE_DIR).filter((f) => f.endsWith('.wav'));
+    const files = fs.readdirSync(TTS_CACHE_DIR).filter((f) => f.endsWith('.wav') || f.endsWith('.mp3'));
     for (const f of files) {
-      fs.unlinkSync(path.join(TTS_CACHE_DIR, f));
+      try { fs.unlinkSync(path.join(TTS_CACHE_DIR, f)); } catch {}
     }
     return res.json({ message: `Cleared ${files.length} cached audio file(s).`, count: files.length });
   } catch (e) {
@@ -1807,6 +2096,88 @@ app.get('/tts-prebake/:jobId', (req, res) => {
   return res.json({ total: job.total, done: job.done, errors: job.errors, status: job.status });
 });
 
+/**
+ * GET /story/:id/chapter/:num/tts-download
+ * Assembles cached TTS chunks for a chapter into a single audio file (MP3 for qwen, WAV for zonos).
+ * Requires the chapter to have been synthesized/prebaked first (chunks must be in cache).
+ */
+app.get('/story/:id/chapter/:num/tts-download', async (req, res) => {
+  const { id, num } = req.params;
+  const chapterNum = parseInt(num, 10);
+  if (!id || !STORY_ID_RE.test(id)) return res.status(400).json({ error: 'Invalid story ID format.' });
+  if (!Number.isInteger(chapterNum) || chapterNum < 1) return res.status(400).json({ error: 'Invalid chapter number.' });
+  let storyData;
+  try { storyData = story.get(id); } catch (e) { return res.status(404).json({ error: e.message }); }
+  const chapter = (storyData.chapters || []).find((c) => c.number === chapterNum);
+  if (!chapter) return res.status(404).json({ error: `Chapter ${chapterNum} not found.` });
+
+  const cfg = readTtsConfig();
+  const engine = cfg.engine || 'zonos';
+  const ext = ttsCacheExt(engine);
+  const contentType = ttsContentType(engine);
+  // Voice/emotion params from query (optional) — default to empty like prebake
+  const voiceId = typeof req.query.voice_id === 'string' ? req.query.voice_id.trim() : '';
+  const emotionPreset = typeof req.query.emotion_preset === 'string' ? req.query.emotion_preset.trim() : '';
+  const speakingRate = req.query.speaking_rate !== undefined ? Number(req.query.speaking_rate) : undefined;
+  const pitchStd = req.query.pitch_std !== undefined ? Number(req.query.pitch_std) : undefined;
+
+  const charDocs = storyRag.listDocs(id, 'character');
+  const characterVoiceMap = {};
+  for (const c of charDocs) { if (c.name && c.voiceId) characterVoiceMap[c.name] = c.voiceId; }
+
+  const chunks = splitIntoTTSChunksWithEmotion(chapter.content, emotionPreset || 'neutral');
+  const files = [];
+  const missing = [];
+  for (const chunk of chunks) {
+    const isGenericSpeaker = GENERIC_SPEAKERS.has(chunk.speaker);
+    const effectiveVoiceId = (!isGenericSpeaker && characterVoiceMap[chunk.speaker]) ? characterVoiceMap[chunk.speaker] : voiceId;
+    const key = ttsCacheKey(chunk.text, effectiveVoiceId, speakingRate, pitchStd, chunk.emotion, engine);
+    const p = path.join(TTS_CACHE_DIR, `${key}${ext}`);
+    if (fs.existsSync(p)) files.push(p);
+    else missing.push(key);
+  }
+  if (!files.length) {
+    return res.status(404).json({ error: 'No cached audio chunks found for this chapter. Generate/prebake chapter audio first.', missing: missing.length, total: chunks.length });
+  }
+
+  try {
+    if (engine === 'qwen') {
+      // MP3 frames (same encoding params) can be concatenated.
+      const out = Buffer.concat(files.map((f) => fs.readFileSync(f)));
+      res.set('Content-Type', 'audio/mpeg');
+      res.set('Content-Length', String(out.length));
+      res.set('Content-Disposition', `attachment; filename="story-${id}-chapter-${chapterNum}.mp3"`);
+      res.set('X-TTS-Missing-Chunks', String(missing.length));
+      return res.send(out);
+    } else {
+      // WAV: use ffmpeg to concatenate properly.
+      const os = require('os');
+      const { execFile } = require('child_process');
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pincerx-ch-'));
+      const listPath = path.join(tmpDir, 'list.txt');
+      const outPath = path.join(tmpDir, 'chapter.wav');
+      fs.writeFileSync(listPath, files.map((f) => `file '${f.replace(/'/g, "'\\''")}'`).join('\n'));
+      await new Promise((resolve, reject) => {
+        execFile('ffmpeg', ['-y', '-v', 'error', '-f', 'concat', '-safe', '0', '-i', listPath, '-c', 'copy', outPath], { timeout: 120000 }, (err, _stdout, stderr) => {
+          if (err) return reject(new Error(stderr || err.message));
+          resolve();
+        });
+      });
+      const out = fs.readFileSync(outPath);
+      try { fs.unlinkSync(listPath); } catch {}
+      try { fs.unlinkSync(outPath); } catch {}
+      try { fs.rmdirSync(tmpDir); } catch {}
+      res.set('Content-Type', 'audio/wav');
+      res.set('Content-Length', String(out.length));
+      res.set('Content-Disposition', `attachment; filename="story-${id}-chapter-${chapterNum}.wav"`);
+      res.set('X-TTS-Missing-Chunks', String(missing.length));
+      return res.send(out);
+    }
+  } catch (e) {
+    return res.status(500).json({ error: `Failed to assemble chapter audio: ${e.message}`, missing: missing.length, total: chunks.length });
+  }
+});
+
 // ─── Coherence Endpoints ────────────────────────────────────────────────────
 
 /**
@@ -2273,8 +2644,8 @@ app.post('/story/:id/localize', async (req, res) => {
 });
 
 if (require.main === module) {
-  app.listen(PORT, async () => {
-    console.log(`PincerX API running on http://localhost:${PORT}`);
+  app.listen(PORT, HOST, async () => {
+    console.log(`PincerX API running on http://${HOST}:${PORT}`);
 
     // Validate configured AI model against available models at startup.
     try {

@@ -1,6 +1,6 @@
 # Qwen TTS migration roadmap
 
-Status: planned, not implemented. Approved direction: Qwen3-TTS as primary candidate; retain Zonos until acceptance.
+Status: Phase 0 audit + Phase 1 standalone benchmark completed (pending user listening acceptance gate). Production integration not implemented. Approved direction: Qwen3-TTS as primary candidate; retain Zonos until acceptance.
 Baseline: main 056945840bfe865269ae7bb52e647519e416b88b.
 Upstream: https://github.com/QwenLM/Qwen3-TTS
 
@@ -17,6 +17,14 @@ PincerX remains a local story and audiobook system. Separate speech inference fr
 ## Architecture
 Story engine -> voice director (speaker, text, emotion, delivery) -> provider registry / bounded queue -> independent Qwen service or existing Zonos adapter -> audio assembly and storage.
 Persist engine-neutral voice profiles (stable character ID, description, reference audio and transcript, provenance, provider-specific metadata). Preserve segment IDs and allow individual regeneration. Keep output format explicit and normalize audio for assembly. Local service binds loopback by default; remote access requires explicit configuration and authentication. Validate input and paths, bound requests and queues, avoid logging story contents or secrets.
+
+## Audio output and storage policy
+- **Default final format:** MP3 (`libmp3lame`), default bitrate **128 kbps** (configurable). Preserve original sample rate where supported.
+- **Temp WAVs:** generate temporary WAV files only when required by the TTS engine. Convert completed audio to MP3, then verify MP3 integrity, duration, and successful decoding **before** deleting the source WAV. Auto-delete temp WAV after successful verified conversion. If conversion fails, **retain the source WAV** for recovery.
+- **No repeated transcodes:** do not repeatedly transcode MP3 files.
+- **Assembly order:** perform chapter/segment assembly before final MP3 encoding to avoid cumulative quality loss.
+- **Exception — character voice references:** preserve original lossless WAV reference audio used for character voice cloning. These are persistent model inputs, not temporary generated audio; do not delete them during audio cleanup.
+- **Benchmark application:** Phase 1 standalone benchmark applies this policy (dialogue outputs -> verified MP3, temp WAV deleted; VoiceDesign reference WAVs preserved as cloning inputs). Future production integration must follow the same policy.
 
 ## Phases and gates
 | Phase | Deliverables | Acceptance gate |
@@ -35,4 +43,4 @@ Use identical original passages and reference voices where supported: narrator, 
 Bootstrap from repository AGENTS.md. Audit current state and planned state, build/update map, zoom into relevant modules, compose bounded micro-tasks with evidence and acceptance criteria. Respect existing governance; do not assume CWAL files are already installed. Document any bootstrap gap before implementation. Update HANDOFF.md at every significant milestone, recording completed work, test evidence, unresolved issues, next task and rollback. Use configurable failure counter to split repeatedly failing tasks. Keep each phase separately reviewable; do not merge to main or remove Zonos without user approval.
 
 ## Immediate next task
-Phase 0: read-only source audit and baseline inventory, followed by a standalone benchmark plan. No dependencies, model downloads, runtime changes or implementation are authorized by this roadmap commit alone.
+Phase 1 acceptance gate: user listening evaluation of `benchmark_results/phase1/` samples (VoiceDesign refs + Base clones). After approval, proceed to Phase 2 provider abstraction (wrap existing Zonos first; no Qwen production integration). Do not merge to main or change default TTS without approval.
