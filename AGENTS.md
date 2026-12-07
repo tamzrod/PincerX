@@ -1,3 +1,22 @@
+# Operation CWAL — version bootstrap
+
+Default: **V2**. Explicit user selection `use CWAL v1` or `use CWAL v2` overrides the default for the session/package. A selection alone is not permission to implement. Unsupported or conflicting selections: stop and clarify. An existing unfinished package pins its version: resume that version unless the user authorizes a deliberate migration; never mix rules or overwrite unfinished work. Check relevant state before mutation or resume; ordinary read-only questions need no full state reconciliation. If both versions have unfinished work, resolve which package is intended before mutation.
+
+Load only the selected router: [V1](versions/v1/AGENTS.md) or [V2](versions/v2/ROUTER.md). Resolve version-owned directives and templates within the selected version directory, not by searching for similarly named root files. For V1, existing target-repository runtime paths in its directives remain relative to the target repository root. V2 uses `workflow/v2/` and the target ICC map (`ICC/`). Project safety and explicit human restrictions always apply. Version selection changes workflow, not permissions. No automatic migration. Report selected version when initiating or resuming work.
+
+When adopting in another repository, copy this selector and both version bundles, preserve the target project's authority rules, and configure host discovery of root AGENTS.md if necessary. This is an instruction framework, not a runtime enforcement engine.
+
+## PincerX adoption (installed 2026-12-07)
+
+- Upstream source: `tamzrod/operation_cwal` @ `fec30965294a969cceb301ba2b75a7cddade196d` (MIT). Bundles under `versions/v1/` and `versions/v2/` are unmodified copies of that commit.
+- V2 runtime: `workflow/v2/state.md` (single authoritative control record), `workflow/v2/handoff.md`, `workflow/v2/tasks/`, `workflow/v2/archive/`.
+- Target ICC map: `ICC/INDEX.md` (currently `NO VERIFIED BASELINE`; a verified map requires separately authorized BLACK SHEEP WALL bootstrap).
+- PincerX project milestone log: `HANDOFF.md`. Update it at every significant PincerX milestone in addition to the V2 operational handoff required by `workflow/v2/STATE.md`.
+- V1 compatibility: `versions/v1/` is preserved unchanged. V1 runtime state (`workflow/active_work/README.md`, root `handoff.md`) is initialized only when an authorized V1 package is created.
+- The PincerX instructions below remain binding and take precedence where they are stricter (project safety, scope restrictions, and TTS/GPU/service boundaries).
+
+---
+
 # PincerX — Agent Notes
 
 ## Stack

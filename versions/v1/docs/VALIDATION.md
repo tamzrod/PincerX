@@ -1,0 +1,3 @@
+# Initial release limitations
+
+This is a synthesized starter specification, not a tested automation implementation. Required future validation: unchanged REUSE without source reads; single dependency UPDATE; bounded REVEAL; unknown-overlay refusal; invalid tree detection; interruption-safe checkpoint and fresh-session resume; role separation; verbose tool-output containment; real engineering workload benchmark. No tests have been executed for this initial documentation seed. No license selected. Emergency recovery and status directives require further donor comparison and owner review. Do not treat templates as active authority.
