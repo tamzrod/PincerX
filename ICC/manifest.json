@@ -1,0 +1,220 @@
+{
+  "nodes": [
+    {
+      "id": "root",
+      "file": "README.md",
+      "parent": null,
+      "children": [
+        "api",
+        "lib",
+        "story",
+        "data",
+        "qwen",
+        "zonos",
+        "tests",
+        "scripts",
+        "deploy",
+        "docs",
+        "public",
+        "pdfs"
+      ],
+      "connectors": [],
+      "sources": [
+        "README.md"
+      ],
+      "state": {
+        "baseline": "1914f7875d62fd513ac0a347b6100034fea0d3ae",
+        "overlay": "unknown",
+        "validity": "unverified"
+      }
+    },
+    {
+      "id": "api",
+      "file": "api/server.js",
+      "parent": "root",
+      "children": [],
+      "connectors": [],
+      "sources": [
+        "api/server.js"
+      ],
+      "state": {
+        "baseline": "1914f7875d62fd513ac0a347b6100034fea0d3ae",
+        "overlay": "unknown",
+        "validity": "unverified"
+      }
+    },
+    {
+      "id": "lib",
+      "file": "lib/ai.js",
+      "parent": "root",
+      "children": [],
+      "connectors": [],
+      "sources": [
+        "lib/ai.js",
+        "lib/rag.js",
+        "lib/feedback.js"
+      ],
+      "state": {
+        "baseline": "1914f7875d62fd513ac0a347b6100034fea0d3ae",
+        "overlay": "unknown",
+        "validity": "unverified"
+      }
+    },
+    {
+      "id": "story",
+      "file": "story/story.js",
+      "parent": "root",
+      "children": [],
+      "connectors": [],
+      "sources": [
+        "story/story.js",
+        "story/story-rag.js",
+        "story/story-coherence.js",
+        "story/story-experience.js",
+        "story/story-localization.js"
+      ],
+      "state": {
+        "baseline": "1914f7875d62fd513ac0a347b6100034fea0d3ae",
+        "overlay": "unknown",
+        "validity": "unverified"
+      }
+    },
+    {
+      "id": "data",
+      "file": "data/ai-config.json",
+      "parent": "root",
+      "children": [],
+      "connectors": [],
+      "sources": [
+        "data/ai-config.json",
+        "data/tts-config.json",
+        "data/docs.json"
+      ],
+      "state": {
+        "baseline": "1914f7875d62fd513ac0a347b6100034fea0d3ae",
+        "overlay": "unknown",
+        "validity": "unverified"
+      }
+    },
+    {
+      "id": "qwen",
+      "file": "qwen/server.py",
+      "parent": "root",
+      "children": [],
+      "connectors": [],
+      "sources": [
+        "qwen/server.py"
+      ],
+      "state": {
+        "baseline": "1914f7875d62fd513ac0a347b6100034fea0d3ae",
+        "overlay": "unknown",
+        "validity": "unverified"
+      }
+    },
+    {
+      "id": "zonos",
+      "file": "zonos/server.py",
+      "parent": "root",
+      "children": [],
+      "connectors": [],
+      "sources": [
+        "zonos/server.py"
+      ],
+      "state": {
+        "baseline": "1914f7875d62fd513ac0a347b6100034fea0d3ae",
+        "overlay": "unknown",
+        "validity": "unverified"
+      }
+    },
+    {
+      "id": "tests",
+      "file": "tests/ai.test.js",
+      "parent": "root",
+      "children": [],
+      "connectors": [],
+      "sources": [
+        "tests/"
+      ],
+      "state": {
+        "baseline": "1914f7875d62fd513ac0a347b6100034fea0d3ae",
+        "overlay": "unknown",
+        "validity": "unverified"
+      }
+    },
+    {
+      "id": "scripts",
+      "file": "scripts/ctl.sh",
+      "parent": "root",
+      "children": [],
+      "connectors": [],
+      "sources": [
+        "scripts/"
+      ],
+      "state": {
+        "baseline": "1914f7875d62fd513ac0a347b6100034fea0d3ae",
+        "overlay": "unknown",
+        "validity": "unverified"
+      }
+    },
+    {
+      "id": "deploy",
+      "file": "deploy/README.md",
+      "parent": "root",
+      "children": [],
+      "connectors": [],
+      "sources": [
+        "deploy/"
+      ],
+      "state": {
+        "baseline": "1914f7875d62fd513ac0a347b6100034fea0d3ae",
+        "overlay": "unknown",
+        "validity": "unverified"
+      }
+    },
+    {
+      "id": "docs",
+      "file": "docs/architecture.md",
+      "parent": "root",
+      "children": [],
+      "connectors": [],
+      "sources": [
+        "docs/"
+      ],
+      "state": {
+        "baseline": "1914f7875d62fd513ac0a347b6100034fea0d3ae",
+        "overlay": "unknown",
+        "validity": "unverified"
+      }
+    },
+    {
+      "id": "public",
+      "file": "public/index.html",
+      "parent": "root",
+      "children": [],
+      "connectors": [],
+      "sources": [
+        "public/index.html"
+      ],
+      "state": {
+        "baseline": "1914f7875d62fd513ac0a347b6100034fea0d3ae",
+        "overlay": "unknown",
+        "validity": "unverified"
+      }
+    },
+    {
+      "id": "pdfs",
+      "file": "pdfs/",
+      "parent": "root",
+      "children": [],
+      "connectors": [],
+      "sources": [
+        "pdfs/"
+      ],
+      "state": {
+        "baseline": "1914f7875d62fd513ac0a347b6100034fea0d3ae",
+        "overlay": "unknown",
+        "validity": "unverified"
+      }
+    }
+  ]
+}
