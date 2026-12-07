@@ -692,6 +692,9 @@ async function _ensureAudioCached(text, voiceId, speakingRate, pitchStd, emotion
   }
 
   if (engine === 'qwen') {
+    if (_ttsPausedReason) {
+      throw new Error(`TTS service error: TTS paused: ${_ttsPausedReason}`);
+    }
     if (!voiceId) {
       const e = new Error('TTS service error: Qwen engine requires a voice_id (design/save a voice first).');
       throw e;
@@ -713,7 +716,9 @@ async function _ensureAudioCached(text, voiceId, speakingRate, pitchStd, emotion
       throw e;
     }
     if (!response.ok) {
-      const detail = await response.text().catch(() => response.statusText);
+      const raw = await response.text().catch(() => response.statusText);
+      let detail = raw;
+      try { const j = JSON.parse(raw); detail = j.detail || j.error || raw; if (Array.isArray(detail)) detail = detail.map(x=>x.msg||JSON.stringify(x)).join('; '); } catch {}
       throw new Error(`TTS service error: ${detail}`);
     }
     const wavBuf = Buffer.from(await response.arrayBuffer());
@@ -914,6 +919,7 @@ function startPrebakeJob(chapterText, voiceId, speakingRate, pitchStd, emotionPr
     const generatedKeys = [];
     for (const chunk of chunks) {
       if (job.status === 'cancelled') break;
+      if (_ttsPausedReason) { job.status = 'cancelled'; job.errors++; console.warn(`[TTS prebake ${jobId}] paused: ${_ttsPausedReason}`); break; }
 
       // Resolve the effective voice for this chunk.  Named character speakers
       // use their profile voice when available; narrator and generic male/female
@@ -1045,6 +1051,134 @@ app.post('/tts/config', (req, res) => {
     return res.json({ message: 'TTS configuration saved.', config: next });
   } catch (e) {
     return res.status(500).json({ error: `Could not save TTS config: ${e.message}` });
+  }
+});
+
+// ── GPU / sequential-mode orchestration (BMOE <-> Qwen) ─────────────────────
+const { execFile: _execFile } = require('child_process');
+const BMOE_SERVICE = process.env.BMOE_SERVICE || 'io.bigmoeonedge.server.service';
+const BMOE_HEALTH_URL = process.env.BMOE_HEALTH_URL || 'http://127.0.0.1:8765/health';
+let _gpuOpLock = null; // {op, startedAt}
+let _ttsPausedReason = null; // string when TTS generation should be paused
+
+function _run(cmd, args, timeout = 30000) {
+  return new Promise((resolve) => {
+    _execFile(cmd, args, { timeout }, (err, stdout, stderr) => {
+      resolve({ ok: !err, code: err && err.code, stdout: String(stdout||'').trim(), stderr: String(stderr||'').trim(), error: err ? err.message : null });
+    });
+  });
+}
+
+async function _bmoeIsActive() {
+  const r = await _run('systemctl', ['--user', 'is-active', BMOE_SERVICE], 10000);
+  return r.stdout === 'active';
+}
+
+async function _waitForGpuFree(minGib, timeoutMs = 60000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const r = await _run('nvidia-smi', ['--query-gpu=memory.free,memory.used,memory.total', '--format=csv,noheader,nounits'], 10000);
+      if (r.ok) {
+        const parts = r.stdout.split('\n')[0].split(',').map(x => Number(x.trim()));
+        const freeGib = parts[0] / 1024;
+        if (freeGib >= minGib) return { ok: true, freeGib: +freeGib.toFixed(3), usedMib: parts[1], totalMib: parts[2] };
+      }
+    } catch {}
+    await new Promise(res => setTimeout(res, 2000));
+  }
+  // last reading
+  try {
+    const r = await _run('nvidia-smi', ['--query-gpu=memory.free,memory.used,memory.total', '--format=csv,noheader,nounits'], 10000);
+    const parts = r.stdout.split('\n')[0].split(',').map(x => Number(x.trim()));
+    return { ok: false, freeGib: +(parts[0]/1024).toFixed(3), usedMib: parts[1], totalMib: parts[2] };
+  } catch { return { ok: false, error: 'Could not read GPU status' }; }
+}
+
+async function _waitForBmoeHealth(timeoutMs = 120000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const r = await fetch(BMOE_HEALTH_URL, { signal: AbortSignal.timeout(3000) });
+      if (r.ok) return { ok: true };
+    } catch {}
+    await new Promise(res => setTimeout(res, 2000));
+  }
+  return { ok: false, error: `BMOE health not ready after ${Math.round(timeoutMs/1000)}s` };
+}
+
+app.get('/gpu/status', async (_req, res) => {
+  const gpu = await _run('nvidia-smi', ['--query-gpu=name,memory.used,memory.free,memory.total,utilization.gpu', '--format=csv,noheader,nounits'], 10000);
+  let gpuInfo = null;
+  if (gpu.ok) {
+    const [name, usedMib, freeMib, totalMib, util] = gpu.stdout.split('\n')[0].split(',').map(x => x.trim());
+    gpuInfo = { name, usedMib: +usedMib, freeMib: +freeMib, totalMib: +totalMib, utilPct: +util, freeGib: +(freeMib/1024).toFixed(3) };
+  }
+  const bmoeActive = await _bmoeIsActive();
+  let bmoeHealth = false;
+  try { const r = await fetch(BMOE_HEALTH_URL, { signal: AbortSignal.timeout(2000) }); bmoeHealth = r.ok; } catch {}
+  let qwen = null;
+  try { const r = await fetch(`${getQwenUrl()}/health`, { signal: AbortSignal.timeout(2000) }); if (r.ok) qwen = await r.json(); } catch {}
+  res.json({ gpu: gpuInfo, bmoe: { service: BMOE_SERVICE, active: bmoeActive, healthy: bmoeHealth }, qwen, lock: _gpuOpLock });
+});
+
+app.post('/gpu/prepare-tts', async (req, res) => {
+  if (req.body?.confirm !== true) {
+    return res.status(400).json({ error: 'Confirmation required. Send {confirm:true} to stop BigMoeOnEdge temporarily for Qwen TTS (sequential GPU mode).', bmoeService: BMOE_SERVICE });
+  }
+  if (_gpuOpLock) return res.status(409).json({ error: `Another GPU operation is in progress: ${_gpuOpLock.op}`, lock: _gpuOpLock });
+  _gpuOpLock = { op: 'prepare-tts', startedAt: new Date().toISOString() };
+  try {
+    const before = await _bmoeIsActive();
+    let stopped = false;
+    if (before) {
+      const stop = await _run('systemctl', ['--user', 'stop', BMOE_SERVICE], 30000);
+      if (!stop.ok) throw new Error(`Failed to stop ${BMOE_SERVICE}: ${stop.stderr || stop.error}`);
+      stopped = true;
+    }
+    const gpu = await _waitForGpuFree(readTtsConfig().minFreeGibForLoad || 4.5, 60000);
+    if (!gpu.ok) {
+      // restore BMOE if we stopped it but still no VRAM
+      if (stopped) { await _run('systemctl', ['--user', 'start', BMOE_SERVICE], 30000); }
+      throw new Error(`Insufficient free VRAM after stopping BMOE (${gpu.freeGib ?? '?'} GiB free). BMOE was ${stopped ? 'restarted' : 'not stopped'}.`);
+    }
+    _ttsPausedReason = null;
+    res.json({ ok: true, message: 'GPU prepared for Qwen TTS.', bmoeWasActive: before, bmoeStopped: stopped, gpu, note: 'BMOE stopped temporarily. Call /gpu/restore-llm after TTS to restore it.' });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  } finally {
+    _gpuOpLock = null;
+  }
+});
+
+app.post('/gpu/restore-llm', async (req, res) => {
+  if (req.body?.confirm !== true) {
+    return res.status(400).json({ error: 'Confirmation required. Send {confirm:true} to unload Qwen and restore BigMoeOnEdge.' });
+  }
+  if (_gpuOpLock) return res.status(409).json({ error: `Another GPU operation is in progress: ${_gpuOpLock.op}`, lock: _gpuOpLock });
+  _gpuOpLock = { op: 'restore-llm', startedAt: new Date().toISOString() };
+  _ttsPausedReason = 'Restoring BigMoeOnEdge (GPU being reclaimed)';
+  try {
+    // Unload Qwen model first (best effort)
+    let qwenUnloaded = false;
+    try {
+      const r = await fetch(`${getQwenUrl()}/unload`, { method: 'POST', signal: AbortSignal.timeout(30000) });
+      qwenUnloaded = r.ok;
+    } catch {}
+    // wait a moment for VRAM release
+    await new Promise(res2 => setTimeout(res2, 2000));
+    const start = await _run('systemctl', ['--user', 'start', BMOE_SERVICE], 30000);
+    if (!start.ok) throw new Error(`Failed to start ${BMOE_SERVICE}: ${start.stderr || start.error}`);
+    const health = await _waitForBmoeHealth(120000);
+    const gpu = await _waitForGpuFree(0, 5000);
+    _ttsPausedReason = null;
+    res.json({ ok: true, message: health.ok ? 'BMOE restored and healthy.' : 'BMOE start issued but health not confirmed yet.', qwenUnloaded, bmoeStarted: true, bmoeHealthy: health.ok, health, gpu });
+  } catch (e) {
+    // keep paused if restore failed mid-way? safer to clear so user can retry manually
+    _ttsPausedReason = null;
+    res.status(500).json({ error: e.message });
+  } finally {
+    _gpuOpLock = null;
   }
 });
 

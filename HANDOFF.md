@@ -136,3 +136,24 @@ Phase 2 per `docs/QWEN-TTS-ROADMAP.md`: define provider abstraction (capability 
 - Zonos default port 8000 is occupied by Portainer on this machine; to use Zonos, run it on a free port and set `ZONOS_URL`.
 - Chapter audio "download" is available via `GET /story/:id/chapter/:num/tts-download` after prebake/generation; UI playback uses existing chunk playback.
 - Qwen emotion control is prompt/instruction-driven (VoiceDesign instruct / text), not Zonos-style preset sliders; UI labels this.
+
+## Milestone: Qwen TTS VRAM contention fix + sequential GPU mode (2026-12-07)
+
+### Root cause
+- Qwen TTS voice generation failed because BigMoeOnEdge occupied ~11.6 GiB on the 12 GiB RTX 3060, leaving ~0.27 GiB free. Qwen sidecar correctly refused model load (needs >=4.5 GiB). No BMOE model-unload HTTP API exists (`/health`, `/v1/models` only); lifecycle control available is systemd user service stop/start.
+
+### Fix
+- Cleaned nested error detail in PincerX TTS error responses (clear VRAM/conflict message reaches UI).
+- Added GPU orchestration endpoints: `GET /gpu/status`, `POST /gpu/prepare-tts {confirm:true}` (stops BMOE, waits for VRAM), `POST /gpu/restore-llm {confirm:true}` (unloads Qwen, restarts BMOE, waits for health). Simple in-process lock + TTS pause flag to prevent concurrent generation during restore.
+- Added UI controls in Voice Settings (Qwen panel): "Prepare GPU (stop BMOE)" / "Restore BMOE" with status messages; status bar shows GPU free/BMOE state.
+
+### Verified E2E evidence
+- Failure while BMOE active: `/tts` returned clear error `Insufficient free VRAM to load base model (0.32 GiB free, need >= 4.50 GiB)...`.
+- Prepare: stopped BMOE, GPU free 11.03 GiB.
+- Design & Preview: ok (preview 3.84s). Save Voice: ok (`e2e-voice`).
+- Existing saved voice `mira` Test/synthesis: MP3 returned (`audio/mpeg`, `X-TTS-Engine: qwen`, miss), 61484 bytes, ffprobe 128kbps/24kHz/3.76s.
+- Restore: Qwen unloaded, BMOE restarted, healthy=true. BMOE after: `{"status":"ok"}`, model `Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf`.
+- Zonos remains available as selectable engine (code/UI preserved); live Zonos sidecar still blocked by port 8000 conflict on this host.
+
+### Caveat
+- Sequential mode stops BMOE service (disruptive but explicit/confirmed). A running chapter prebake can contend for GPU; restore now pauses TTS generation and unloads Qwen, but avoid starting long prebake right before restore.

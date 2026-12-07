@@ -1423,6 +1423,12 @@
         <button class="btn-secondary" type="button" id="qwen-save-voice-btn" onclick="qwenSaveDesignedVoice()" disabled>Save Voice</button>
         <button class="btn-secondary" type="button" onclick="qwenUnloadModel()">Unload Qwen Model</button>
       </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;padding:8px;background:#fff8e6;border-radius:6px;border:1px solid #f0e0a0">
+        <span style="font-size:12px;color:#665500;width:100%"><b>Sequential GPU mode</b> (RTX 3060 12GB): BMOE and Qwen cannot share GPU. Use these before/after Qwen TTS:</span>
+        <button class="btn-secondary" type="button" id="gpu-prepare-btn" onclick="gpuPrepareForTts()">⏸ Prepare GPU (stop BMOE)</button>
+        <button class="btn-secondary" type="button" id="gpu-restore-btn" onclick="gpuRestoreLlm()">▶ Restore BMOE</button>
+        <span id="gpu-mode-status" style="font-size:12px;color:#555;align-self:center"></span>
+      </div>
       <audio id="qwen-preview-audio" controls style="width:100%;display:none;margin-bottom:8px"></audio>
       <div class="field-group">
         <label for="qwen-voice-select">Saved Qwen voices (used for synthesis)</label>
@@ -3539,11 +3545,18 @@
       if (sel) sel.value = cfg.engine || 'zonos';
       const q = cfg.qwen || {};
       const z = cfg.zonos || {};
+      let gpuLine = '';
+      try {
+        const gs = await (await fetch('/gpu/status')).json();
+        if (gs && gs.gpu) {
+          gpuLine = ` | GPU: ${gs.gpu.freeGib} GiB free / ${gs.gpu.totalMib} MiB total | BMOE: ${gs.bmoe?.active ? 'active' : 'stopped'}${gs.bmoe?.healthy ? '(healthy)' : ''}`;
+        }
+      } catch {}
       const qPart = q.reachable
         ? `Qwen: reachable (${q.loaded_model || 'no model loaded'}, free VRAM ${q.gpu?.free_gib ?? '?'} GiB)`
         : `Qwen: not reachable (${q.error || 'offline'})`;
       const zPart = z.reachable ? 'Zonos: reachable' : `Zonos: not reachable`;
-      el.textContent = `Engine: ${cfg.engine} · ${qPart} · ${zPart} · MP3 ${cfg.mp3BitrateKbps || 128}kbps`;
+      el.textContent = `Engine: ${cfg.engine} · ${qPart} · ${zPart} · MP3 ${cfg.mp3BitrateKbps || 128}kbps${gpuLine}`;
       el.style.background = (cfg.engine === 'qwen' ? (q.reachable ? '#f0fff4' : '#fff8e1') : (z.reachable ? '#f0fff4' : '#fff8e1'));
       applyTtsEngineUi(cfg.engine || 'zonos');
       if ((cfg.engine || 'zonos') === 'qwen') await loadQwenVoices();
@@ -3710,6 +3723,46 @@
       msg.className = 'msg success';
       await refreshTtsEngineStatus();
     } catch (e) { msg.textContent = `Unload failed: ${e.message}`; msg.className = 'msg error'; }
+  }
+
+  async function gpuPrepareForTts() {
+    const msg = document.getElementById('qwen-voice-msg');
+    const status = document.getElementById('gpu-mode-status');
+    if (!confirm('Stop BigMoeOnEdge temporarily to free GPU for Qwen TTS? (It will be restarted with "Restore BMOE".)')) return;
+    msg.textContent = 'Preparing GPU: stopping BigMoeOnEdge and waiting for VRAM...'; msg.className = 'msg';
+    if (status) status.textContent = 'Preparing GPU…';
+    try {
+      const r = await fetch('/gpu/prepare-tts', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({confirm:true}) });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || 'Prepare failed');
+      msg.textContent = `GPU ready for Qwen TTS. ${data.bmoeStopped ? 'BMOE stopped.' : 'BMOE was already stopped.'} Free VRAM: ${data.gpu?.freeGib ?? '?'} GiB. You can now Design/Preview/Test.`;
+      msg.className = 'msg success';
+      if (status) status.textContent = 'GPU ready (BMOE stopped)';
+      await refreshTtsEngineStatus();
+    } catch (e) {
+      msg.textContent = `Prepare GPU failed: ${e.message}`; msg.className = 'msg error';
+      if (status) status.textContent = 'Prepare failed';
+    }
+  }
+
+  async function gpuRestoreLlm() {
+    const msg = document.getElementById('qwen-voice-msg');
+    const status = document.getElementById('gpu-mode-status');
+    if (!confirm('Unload Qwen model and restart BigMoeOnEdge?')) return;
+    msg.textContent = 'Restoring LLM: unloading Qwen and starting BigMoeOnEdge...'; msg.className = 'msg';
+    if (status) status.textContent = 'Restoring BMOE…';
+    try {
+      const r = await fetch('/gpu/restore-llm', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({confirm:true}) });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || 'Restore failed');
+      msg.textContent = `BMOE restore: ${data.message} (healthy=${data.bmoeHealthy}, qwenUnloaded=${data.qwenUnloaded})`;
+      msg.className = data.bmoeHealthy ? 'msg success' : 'msg';
+      if (status) status.textContent = data.bmoeHealthy ? 'BMOE restored' : 'BMOE starting…';
+      await refreshTtsEngineStatus();
+    } catch (e) {
+      msg.textContent = `Restore failed: ${e.message}`; msg.className = 'msg error';
+      if (status) status.textContent = 'Restore failed';
+    }
   }
 
   async function openVoiceSettings() {
